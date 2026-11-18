@@ -2857,6 +2857,56 @@ function Get-RecentlyWrittenFiles {
         }
     }
 
+    # --- USER PROFILE ROOT - NEW FOLDERS / DROPPED FILES CHECK ---
+    # The profile root itself (C:\Users\<user>\) isn't in the recursive scan, so a folder or file
+    # placed directly there (e.g. a hidden staging folder) would otherwise be missed entirely.
+    # Folders are judged by CreationTime only: standard profile folders (AppData, Downloads...)
+    # have their LastWriteTime updated constantly by normal activity, which would be pure noise.
+    foreach ($ud in $userDirs) {
+        Get-ChildItem $ud.FullName -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Attributes -match "ReparsePoint") { return }   # legacy junctions like "Application Data"
+            if ($_.CreationTime -ge $startTime) {
+                $hiddenTag = if ($_.Attributes -match "Hidden") { " [HIDDEN]" } else { "" }
+                $owner = Get-AssociatedUser -path $_.FullName
+                $matchCount++
+                $results += [PSCustomObject]@{
+                    Type            = "Recently Written File"
+                    User            = $owner
+                    Timestamp       = "Created: $($_.CreationTime.ToString('yyyy-MM-dd HH:mm:ss')) | Modified: $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))"
+                    Name            = $_.Name
+                    Value           = "$($_.FullName)  [NEW FOLDER in user profile root]$hiddenTag"
+                    SHA1            = "N/A"
+                    SHA256          = "N/A"
+                    RemediationType = "File"
+                    RemediationPath = $_.FullName
+                }
+            }
+        }
+
+        foreach ($ext in $targetExtensions) {
+            Get-ChildItem $ud.FullName -Filter $ext -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($noisyExtensions -contains $_.Extension.ToLower()) { return }
+                if ($_.CreationTime -ge $startTime -or $_.LastWriteTime -ge $startTime) {
+                    $hiddenTag = if ($_.Attributes -match "Hidden") { " [HIDDEN]" } else { "" }
+                    $owner = Get-AssociatedUser -path $_.FullName
+                    $hashes = Get-FileHashes -filePath $_.FullName
+                    $matchCount++
+                    $results += [PSCustomObject]@{
+                        Type            = "Recently Written File"
+                        User            = $owner
+                        Timestamp       = "Created: $($_.CreationTime.ToString('yyyy-MM-dd HH:mm:ss')) | Modified: $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))"
+                        Name            = $_.Name
+                        Value           = "$($_.FullName)  [Dropped in user profile root]$hiddenTag"
+                        SHA1            = $hashes.SHA1
+                        SHA256          = $hashes.SHA256
+                        RemediationType = "File"
+                        RemediationPath = $_.FullName
+                    }
+                }
+            }
+        }
+    }
+
     foreach ($path in $searchPaths) {
         if (-not (Test-Path $path)) { continue }
         
