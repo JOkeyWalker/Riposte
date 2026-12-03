@@ -848,6 +848,7 @@ function Process-RemediationLoop {
         [switch]$showSCOption,
         [switch]$noRemediation,
         [switch]$showEventLogOption,
+        [switch]$showBackOption,
         [int]$eventLogCount = 0
     )
     
@@ -1043,12 +1044,16 @@ function Process-RemediationLoop {
         if ($showEventLogOption) {
             Write-Host "  [E]  View Related Event Log Matches ($eventLogCount found)" -ForegroundColor Cyan
         }
+        if ($showBackOption) {
+            Write-Host "  [B]  Back to RMM Results" -ForegroundColor Cyan
+        }
         if ($noRemediation) {
             Write-Host "  [R]  Return to Menu" -ForegroundColor Cyan
         } else {
             Write-Host "  Remediation: Enter number(s) (e.g., 1,3,5) | [R] Return to Menu" -ForegroundColor Cyan
         }
         Write-Host "---------------------------------------------------------------" -ForegroundColor DarkCyan
+        $script:RemediationRemainingItems = @($activeItems)
         $remedChoice = Repair-Input (Read-Host " [+] Select Option")
         
         if ($remedChoice -eq 'R' -or $remedChoice -eq 'r' -or -not $remedChoice) {
@@ -1064,6 +1069,11 @@ function Process-RemediationLoop {
         if ($showEventLogOption -and ($remedChoice -eq 'E' -or $remedChoice -eq 'e')) {
             $loop = $false
             return 'VIEW_EVENT_LOGS'
+        }
+
+        if ($showBackOption -and ($remedChoice -eq 'B' -or $remedChoice -eq 'b')) {
+            $loop = $false
+            return 'BACK'
         }
         
         if ($usePaging -and ($remedChoice -eq 'N' -or $remedChoice -eq 'n')) {
@@ -3676,9 +3686,18 @@ function Get-RMMHunt {
         $scFound = $results | Where-Object { $_.Type -like "RMM: ScreenConnect*" } | Select-Object -First 1
         $loopParams = @{ items = $results; title = "RMM SOFTWARE HUNT RESULTS" }
         if ($scFound) { $loopParams['showSCOption'] = $true }
-        $loopResult = Process-RemediationLoop @loopParams
+        # Results and Session History loop: [S] opens history, [B] in history comes back here.
+        # History is built once and cached, and the results list shown on return only contains
+        # items that haven't already been remediated.
+        $scResults = $null
+        $viewItems = $results
+        while ($true) {
+            $loopParams['items'] = $viewItems
+            $loopResult = Process-RemediationLoop @loopParams
+            if ($loopResult -ne 'SC_HISTORY') { break }
+            $viewItems = @($script:RemediationRemainingItems)
 
-        if ($loopResult -eq 'SC_HISTORY') {
+            if ($null -eq $scResults) {
                 # How far back Session History looks. The Application log often rolls over before this,
                 # in which case the rollover warning below tells you how far back it actually reaches.
                 $scHistoryDays = 60
@@ -3723,7 +3742,7 @@ function Get-RMMHunt {
                         Write-Host "    A client is registered but logged nothing in the retained window - likely no remote sessions took place." -ForegroundColor DarkGray
                     }
                     Pause
-                    return
+                    continue   # back to the RMM results
                 }
 
                 Write-Host "[+] Found $($scEvents.Count) event(s)" -ForegroundColor Green
@@ -3834,7 +3853,9 @@ function Get-RMMHunt {
                         RemediationPath = "N/A"
                     })
                 }
-                Process-RemediationLoop -items $scResults -title "SCREENCONNECT SESSION HISTORY" -noRemediation
+            }
+                $histResult = Process-RemediationLoop -items $scResults -title "SCREENCONNECT SESSION HISTORY" -noRemediation -showBackOption
+                if ($histResult -ne 'BACK') { break }
         }
     } else {
         Write-Host "`n[+] No known RMM software detected on this endpoint." -ForegroundColor Green
