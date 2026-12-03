@@ -3146,6 +3146,46 @@ function Get-InstallDateFromPath {
     } catch { return "Unknown" }
 }
 
+function Get-PrefetchText {
+    # Returns the readable text of a Prefetch (.pf) file so embedded paths can be searched.
+    # Windows 10/11 store Prefetch files compressed (header "MAM"), so reading the raw bytes finds
+    # nothing. Those are decompressed with the built-in Windows routine (ntdll RtlDecompressBufferEx,
+    # XPRESS Huffman). Older uncompressed files are read as-is. Returns "" if it can't be read.
+    param([string]$Path)
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -ge 8 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x41 -and $bytes[2] -eq 0x4D) {
+            if (-not ('RiposteNative.PrefetchDecompress' -as [type])) {
+                Add-Type -ErrorAction Stop -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+namespace RiposteNative {
+  public static class PrefetchDecompress {
+    [DllImport("ntdll.dll")] static extern uint RtlGetCompressionWorkSpaceSize(ushort fmt, out uint bufWs, out uint fragWs);
+    [DllImport("ntdll.dll")] static extern uint RtlDecompressBufferEx(ushort fmt, byte[] outBuf, int outSize, byte[] inBuf, int inSize, out int finalSize, byte[] ws);
+    public static byte[] Decompress(byte[] data) {
+      int size = BitConverter.ToInt32(data, 4);
+      if (size <= 0 || size > 64 * 1024 * 1024) return null;
+      byte[] comp = new byte[data.Length - 8];
+      Array.Copy(data, 8, comp, 0, comp.Length);
+      uint bufWs, fragWs;
+      if (RtlGetCompressionWorkSpaceSize(4, out bufWs, out fragWs) != 0) return null;
+      byte[] ws = new byte[fragWs];
+      byte[] outBuf = new byte[size];
+      int finalSize;
+      if (RtlDecompressBufferEx(4, outBuf, size, comp, comp.Length, out finalSize, ws) != 0) return null;
+      return outBuf;
+    }
+  }
+}
+'@
+            }
+            $bytes = [RiposteNative.PrefetchDecompress]::Decompress($bytes)
+            if (-not $bytes) { return "" }
+        }
+        return [System.Text.Encoding]::Unicode.GetString($bytes)
+    } catch { return "" }
+}
+
 function Get-RMMHunt {
     Show-Banner
     Write-Host "===============================================================" -ForegroundColor DarkCyan
@@ -3554,7 +3594,7 @@ function Get-RMMHunt {
     $scPrefetch = @()
     try {
         Get-ChildItem "C:\Windows\Prefetch" -Filter "SCREENCONNECT*.pf" -ErrorAction SilentlyContinue | ForEach-Object {
-            $pfText = try { [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($_.FullName)).ToUpper() } catch { "" }
+            $pfText = (Get-PrefetchText -Path $_.FullName).ToUpper()
             $scPrefetch += [PSCustomObject]@{ LastRun = $_.LastWriteTime; Text = $pfText }
         }
     } catch {}
@@ -3652,28 +3692,40 @@ function Get-RMMHunt {
         } catch {}
     }
 
-    # Prefetch evidence - execution proof even after binary removed
+    # Prefetch evidence - proves a ScreenConnect program ran, even if the binary has since been removed.
+    # It does NOT mean someone connected: an installed client starts ScreenConnect.WindowsClient.exe
+    # on its own at boot/logon and on session changes. The note on each result says which case applies.
     try {
         Get-ChildItem "C:\Windows\Prefetch" -Filter "SCREENCONNECT*.pf" -ErrorAction SilentlyContinue |
             ForEach-Object {
                 $lastExec = try { $_.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss") } catch { "Unknown" }
 
-                # Attempt to extract the original instance ID by reading path strings embedded in the .pf file
+                # Instance ID from the path recorded inside the (decompressed) Prefetch file
                 $instanceId = "Unknown"
-                try {
-                    $pfBytes = [System.IO.File]::ReadAllBytes($_.FullName)
-                    $pfText  = [System.Text.Encoding]::Unicode.GetString($pfBytes)
-                    if ($pfText -match 'SCREENCONNECT CLIENT \(([A-F0-9]+)\)') {
-                        $instanceId = $Matches[1]
+                $pfText = Get-PrefetchText -Path $_.FullName
+                if ($pfText -match 'SCREENCONNECT CLIENT \(([A-F0-9]+)\)') {
+                    $instanceId = $Matches[1].ToLower()
+                }
+
+                $note = if ($instanceId -ne "Unknown") {
+                    $installed = (Test-Path "${env:ProgramFiles(x86)}\ScreenConnect Client ($instanceId)") -or (Test-Path "$env:ProgramFiles\ScreenConnect Client ($instanceId)")
+                    if ($installed) {
+                        "Installed client present - it runs on its own at startup/logon, so this is not evidence of a session. Check Session History for connections."
+                    } else {
+                        "Client no longer installed - execution confirmed even though the binary is gone. Check Session History and the relay of any remaining clients."
                     }
-                } catch {}
+                } elseif ($pfText) {
+                    "Ran from outside an installed client folder (e.g. ClickOnce or one-time session). Execution only - check Session History and Browser History."
+                } else {
+                    "Execution only (Prefetch file could not be read) - does not by itself mean a session took place."
+                }
 
                 $results += [PSCustomObject]@{
                     Type            = "RMM: ScreenConnect"
                     User            = "Prefetch Evidence"
-                    Timestamp       = "Last updated (~execution time): $lastExec"
+                    Timestamp       = "Last run (Prefetch): $lastExec"
                     Name            = "ScreenConnect"
-                    Value           = "$($_.FullName) | Instance ID: $instanceId | Execution confirmed even if binary removed"
+                    Value           = "$($_.FullName) | Instance ID: $instanceId | $note"
                     SHA1            = "N/A"
                     SHA256          = "N/A"
                     RemediationType = "File"
