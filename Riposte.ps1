@@ -3535,7 +3535,20 @@ function Get-RMMHunt {
         return ""
     }
 
-    # ClickOnce detection - scre*tion* folders under AppData\Local\Apps.0
+    # ClickOnce detection - scre*tion* folders under AppData\Local\Apps\2.0
+    # NOTE: the ClickOnce cache folder is created the FIRST time a given client version is
+    # downloaded. Later browser-launched sessions reuse the cached copy, so its creation date is
+    # "first cached", not when the latest session ran. The last run time comes from Prefetch:
+    # each ScreenConnect .pf file records the full path it ran from, so it can be matched to the
+    # specific ClickOnce folder.
+    $scPrefetch = @()
+    try {
+        Get-ChildItem "C:\Windows\Prefetch" -Filter "SCREENCONNECT*.pf" -ErrorAction SilentlyContinue | ForEach-Object {
+            $pfText = try { [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($_.FullName)).ToUpper() } catch { "" }
+            $scPrefetch += [PSCustomObject]@{ LastRun = $_.LastWriteTime; Text = $pfText }
+        }
+    } catch {}
+
     try {
         Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notmatch "^(Public|Default|Default User|All Users)$" } |
@@ -3548,11 +3561,26 @@ function Get-RMMHunt {
                     if (-not $hasPayload) { continue }
                     $relay = Get-SCRelayFromDir $sd.FullName
                     $trust = if ($relay -match "^\d{1,3}\.") { " [UNKNOWN - IP-based]" } elseif ($relay -match "screenconnect\.com|connectwise\.com") { " [OURS]" } elseif ($relay) { " [UNKNOWN]" } else { "" }
-                    $installDate = try { $sd.CreationTime.ToString("yyyy-MM-dd HH:mm:ss") } catch { "Unknown" }
+
+                    $firstCached = try { $sd.CreationTime.ToString("yyyy-MM-dd HH:mm:ss") } catch { "Unknown" }
+
+                    # Last run: newest Prefetch entry whose recorded paths include this ClickOnce folder
+                    $folderKey = $sd.Name.ToUpper()
+                    $pfHit = $scPrefetch | Where-Object { $_.Text -and $_.Text.Contains($folderKey) } |
+                        Sort-Object LastRun -Descending | Select-Object -First 1
+                    $lastRunLabel = if ($pfHit) {
+                        "Last run: $($pfHit.LastRun.ToString('yyyy-MM-dd HH:mm:ss')) (Prefetch)"
+                    } else {
+                        # Fallback: newest file written anywhere in the folder
+                        $newest = Get-ChildItem $sd.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
+                            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                        if ($newest) { "Last file activity: $($newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) (no Prefetch match)" } else { "Last run: Unknown" }
+                    }
+
                     $results += [PSCustomObject]@{
                         Type            = "RMM: ScreenConnect"
                         User            = "ClickOnce (Browser Launch)"
-                        Timestamp       = "Installed: $installDate"
+                        Timestamp       = "First cached: $firstCached | $lastRunLabel"
                         Name            = "ScreenConnect"
                         Value           = $sd.FullName
                         SHA1            = if ($relay) { "$relay$trust" } else { "N/A" }
